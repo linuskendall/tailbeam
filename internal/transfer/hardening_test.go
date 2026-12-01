@@ -402,42 +402,92 @@ func testOffer(size int64, root string) OfferV2 {
 	return OfferV2{Version: 2, ID: strings.Repeat("a", 64), Name: "example.bin", Size: size, ChunkSize: testChunk, Hash: v2Hash, Root: root}
 }
 
-// A second receive into the same directory must not replace the partial file
-// that a running receive is writing, even for a different offer.
-func TestOpenPartialRefusesConcurrentReceive(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("no flock")
-	}
-	dir := t.TempDir()
-	part, state := V2PartialPaths(dir, testSender, "example.bin")
-	a := testOffer(3*testChunk, strings.Repeat("1", 64))
-	f, _, err := openPartial(part, state, a, testSender)
+// A second receive of the same name into the same directory must wait for
+// nothing and touch nothing: it fails before it looks at the partial file.
+func TestLockDestRefusesSecondReceive(t *testing.T) {
+	path := v2LockPath(t.TempDir(), "example.bin")
+	l, err := lockDest(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
-	for _, o := range []OfferV2{a, testOffer(3*testChunk, strings.Repeat("2", 64))} {
-		if g, _, err := openPartial(part, state, o, testSender); !errors.Is(err, errPartialBusy) {
-			if g != nil {
-				g.Close()
-			}
-			t.Fatalf("second openPartial: want errPartialBusy, got %v", err)
+	if g, err := lockDest(path); !errors.Is(err, errPartialBusy) {
+		if g != nil {
+			unlockDest(g)
 		}
+		t.Fatalf("second lockDest: want errPartialBusy, got %v", err)
 	}
-	st, err := os.Lstat(part)
+	unlockDest(l)
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("lock file left behind: %v", err)
+	}
+	l, err = lockDest(path)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("after release: %v", err)
 	}
-	if fst, _ := f.Stat(); !os.SameFile(st, fst) {
-		t.Fatal("partial file was replaced under a running receive")
+	unlockDest(l)
+}
+
+// Fresh receives that start together: exactly one downloads and publishes,
+// and the others fail without removing its partial file.
+func TestConcurrentFreshReceivesKeepOnePartial(t *testing.T) {
+	data := randomData(3*testChunk, 11)
+	s := senderV2(t, writeSource(t, data), allow)
+	for iter := range 50 {
+		release := make(chan struct{})
+		ts := intercepted(t, s, func(w http.ResponseWriter, r *http.Request) bool {
+			if isAck(r) { // keep the shared offer open for the next iteration
+				w.WriteHeader(http.StatusNoContent)
+				return true
+			}
+			if isFile(r) {
+				<-release
+			}
+			return false
+		})
+		dir := t.TempDir()
+		const n = 4
+		start := make(chan struct{})
+		results := make(chan error, n)
+		for range n {
+			go func() {
+				<-start
+				_, err := plainDownload(context.Background(), ts, dir, 1<<20, 0)
+				results <- err
+			}()
+		}
+		close(start)
+		var errs []error
+		timeout := time.After(5 * time.Second)
+	wait:
+		for len(errs) < n-1 {
+			select {
+			case err := <-results:
+				errs = append(errs, err)
+			case <-timeout:
+				break wait
+			}
+		}
+		close(release)
+		for len(errs) < n {
+			errs = append(errs, <-results)
+		}
+		ok := 0
+		for _, err := range errs {
+			switch {
+			case err == nil:
+				ok++
+			case !errors.Is(err, errPartialBusy):
+				t.Fatalf("iteration %d: %v", iter, err)
+			}
+		}
+		if ok != 1 {
+			t.Fatalf("iteration %d: %d receives succeeded", iter, ok)
+		}
+		if got, _ := os.ReadFile(filepath.Join(dir, "example.bin")); !bytes.Equal(got, data) {
+			t.Fatalf("iteration %d: published file differs", iter)
+		}
+		onlyEntry(t, dir, "example.bin")
 	}
-	// Once the first receive exits, a new offer may replace the stale file.
-	f.Close()
-	g, resumed, err := openPartial(part, state, testOffer(3*testChunk, strings.Repeat("2", 64)), testSender)
-	if err != nil || resumed {
-		t.Fatalf("after release: resumed=%v err=%v", resumed, err)
-	}
-	g.Close()
 }
 
 // Blocks reserved by preallocate count as already allocated, so a resume does

@@ -165,6 +165,13 @@ func V2PartialPaths(dir, sender, name string) (part, state string) {
 	return base + ".part", base + ".state"
 }
 
+// v2LockPath names the lock file that a receive of name into dir holds from
+// before it checks the destination until it returns.
+func v2LockPath(dir, name string) string {
+	k := sha256.Sum256([]byte(name))
+	return filepath.Join(dir, ".tailbeam-v2-"+hex.EncodeToString(k[:16])+".lock")
+}
+
 func v2Regular(path string) (os.FileInfo, error) {
 	st, err := os.Lstat(path)
 	if err != nil {
@@ -220,9 +227,9 @@ func (s *v2State) save(path string) error {
 }
 
 // openPartial reuses a matching partial file (resumed is true) or starts a
-// new, empty one.
+// new, empty one. The caller holds the lock from v2LockPath.
 func openPartial(part, statePath string, o OfferV2, sender string) (f *os.File, resumed bool, err error) {
-	if st, err := v2Regular(part); err == nil {
+	if st, err := v2Regular(part); err == nil && st.Size() == o.Size && loadV2State(statePath, o, sender) != nil {
 		old, err := os.OpenFile(part, os.O_RDWR, 0)
 		if err != nil {
 			return nil, false, err
@@ -231,14 +238,7 @@ func openPartial(part, statePath string, o OfferV2, sender string) (f *os.File, 
 			old.Close()
 			return nil, false, errors.New("partial file changed while opening")
 		}
-		if err := lockPartial(old); err != nil {
-			old.Close()
-			return nil, false, err
-		}
-		if st.Size() == o.Size && loadV2State(statePath, o, sender) != nil {
-			return old, true, nil
-		}
-		defer old.Close() // keep the lock while the stale files are removed
+		return old, true, nil
 	}
 	// Stale or mismatched (for example the source changed): start over.
 	// Remove never follows a symlink.
@@ -249,10 +249,6 @@ func openPartial(part, statePath string, o OfferV2, sender string) (f *os.File, 
 	}
 	f, err = os.OpenFile(part, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
-		return nil, false, err
-	}
-	if err := lockPartial(f); err != nil {
-		f.Close()
 		return nil, false, err
 	}
 	if err := f.Truncate(o.Size); err != nil {
@@ -565,6 +561,13 @@ func downloadChunked(ctx context.Context, o OfferV2, sender, dir string, maxByte
 	if maxBytes < 0 || o.Size > maxBytes {
 		return "", fmt.Errorf("file is %d bytes, more than --max-bytes %d", o.Size, maxBytes)
 	}
+	// One receive per destination name, so no other receive can remove or
+	// replace this one's partial file.
+	lock, err := lockDest(v2LockPath(dir, o.Name))
+	if err != nil {
+		return "", err
+	}
+	defer unlockDest(lock)
 	dest := filepath.Join(dir, o.Name)
 	if _, err := os.Lstat(dest); err == nil {
 		return "", fmt.Errorf("destination already exists: %s", dest)
@@ -620,7 +623,7 @@ func downloadChunked(ctx context.Context, o OfferV2, sender, dir string, maxByte
 	if err := f.Sync(); err != nil {
 		return "", err
 	}
-	// Publish only the inode that was verified; the lock stays held until f closes.
+	// Publish only the inode that was verified.
 	fst, err := f.Stat()
 	if err != nil {
 		return "", err
