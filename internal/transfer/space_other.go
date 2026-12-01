@@ -8,3 +8,5 @@ import "os"
 func freeSpace(string) (uint64, bool, error) { return 0, false, nil }
 
 func preallocate(*os.File, int64) error { return nil }
+
+func allocatedBytes(*os.File) (int64, bool) { return 0, false }

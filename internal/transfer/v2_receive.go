@@ -584,10 +584,15 @@ func downloadChunked(ctx context.Context, o OfferV2, sender, dir string, maxByte
 			missing += o.chunkLen(i)
 		}
 	}
+	// Blocks reserved by an earlier preallocate need no new space on resume.
+	need := missing
+	if alloc, ok := allocatedBytes(f); ok {
+		need = max(0, min(missing, o.Size-alloc))
+	}
 	if free, ok, err := freeSpace(dir); err != nil {
 		return "", err
-	} else if ok && uint64(missing) > free {
-		return "", fmt.Errorf("not enough free space in %s: need %d more bytes, have %d (partial download kept)", dir, missing, free)
+	} else if ok && uint64(need) > free {
+		return "", fmt.Errorf("not enough free space in %s: need %d more bytes, have %d (partial download kept)", dir, need, free)
 	}
 	if err := preallocate(f, o.Size); err != nil {
 		return "", fmt.Errorf("preallocate: %w", err)

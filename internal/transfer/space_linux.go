@@ -28,3 +28,17 @@ func preallocate(f *os.File, size int64) error {
 	}
 	return err
 }
+
+// allocatedBytes reports the disk space already allocated to f, including
+// blocks reserved by an earlier preallocate.
+func allocatedBytes(f *os.File) (int64, bool) {
+	st, err := f.Stat()
+	if err != nil {
+		return 0, false
+	}
+	s, ok := st.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
+	}
+	return s.Blocks * 512, true
+}

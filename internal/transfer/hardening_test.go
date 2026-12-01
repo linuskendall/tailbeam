@@ -439,3 +439,33 @@ func TestOpenPartialRefusesConcurrentReceive(t *testing.T) {
 	}
 	g.Close()
 }
+
+// Blocks reserved by preallocate count as already allocated, so a resume does
+// not ask for the same space twice.
+func TestAllocatedBytesSeesPreallocation(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("linux only")
+	}
+	f, err := os.Create(filepath.Join(t.TempDir(), "p"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	const size = 8 << 20
+	if err := f.Truncate(size); err != nil {
+		t.Fatal(err)
+	}
+	if err := preallocate(f, size); err != nil {
+		t.Fatal(err)
+	}
+	alloc, ok := allocatedBytes(f)
+	if !ok {
+		t.Fatal("allocatedBytes unavailable on linux")
+	}
+	if alloc == 0 {
+		t.Skip("filesystem ignores fallocate")
+	}
+	if alloc < size {
+		t.Fatalf("allocated %d, want at least %d", alloc, size)
+	}
+}
