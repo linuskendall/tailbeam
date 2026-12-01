@@ -58,6 +58,9 @@ func v2Request(ctx context.Context, c *http.Client, method, url, rangeHeader str
 		if err := modeError(resp, modeE2E); err != nil {
 			return nil, err
 		}
+		if resp.StatusCode == http.StatusGone {
+			return nil, ErrOfferGone
+		}
 		return nil, statusError(resp.StatusCode)
 	}
 	return resp, nil
