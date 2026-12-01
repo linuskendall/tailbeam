@@ -129,6 +129,10 @@ output directory, both mode 0600, and holds a lock file while it runs:
   second receive of the same name into the same directory fails at once. If
   the filesystem cannot lock (for example NFSv3 without a working lockd), the
   receive fails; mount it with `local_lock=flock` or receive to a local disk.
+  `local_lock=flock` (and `nolock`) lock only on that NFS client, so the lock
+  protects receives on one host only. Receives of the same name from two hosts
+  into one shared export are not protected and can remove each other's partial
+  file; this is a known limit.
 
 The key uses the sender's identity and file name, not the offer ID or root, so a
 rerun finds the previous attempt even after the sender restarts or the source
