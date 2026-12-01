@@ -133,16 +133,17 @@ func run(ctx context.Context, args []string) error {
 		if fromArgs {
 			fmt.Fprintln(os.Stderr, "warning: a code on the command line is visible to other local users (ps); prefer TAILBEAM_CODE or the prompt")
 		}
-		if code == nil && !*plaintext {
-			if code, err = promptCode(os.Stdin, os.Stderr); err != nil {
-				return err
-			}
-		}
 	}
 	if *deadline > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, *deadline)
 		defer cancel()
+	}
+	if mode == "receive" && code == nil && !*plaintext {
+		var err error
+		if code, err = promptCode(ctx, os.Stdin, os.Stderr); err != nil {
+			return err
+		}
 	}
 	b := tailnet.NewLocal(*socket)
 	sctx, scancel := context.WithTimeout(ctx, *timeout)
