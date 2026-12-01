@@ -107,7 +107,9 @@ file requests may run at once (more get 429), and only `ack` takes the lock.
 Each write extends a one-minute write deadline, so a stalled peer releases its
 slot instead of blocking retries until TCP gives up.
 
-`POST /v2/ack/{id}` completes the offer (204); every later request gets 410.
+`POST /v2/ack/{id}` completes the offer (204); every later request gets 410,
+and the sender closes its listener at once. How the receiver treats each ack
+reply is in [how-it-works.md](how-it-works.md#publishing-the-file).
 
 ## Receiver state and resume
 

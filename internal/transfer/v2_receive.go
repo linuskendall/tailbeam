@@ -653,15 +653,24 @@ func downloadChunked(ctx context.Context, o OfferV2, sender, dir string, maxByte
 		return dest, fmt.Errorf("file saved at %s, but acknowledgement failed: %w", dest, err)
 	}
 	if unconfirmed && progress != nil {
-		fmt.Fprintln(progress, "warning: the sender exited before it confirmed the acknowledgement; the file is saved and verified")
+		fmt.Fprintln(progress, "warning: the acknowledgement reply was lost and the sender has since finished or exited; the file is saved and verified")
 	}
 	return dest, nil
 }
 
-// ackWithRetry sends the final acknowledgement a few times. A 410 on a retry
-// means an earlier attempt reached the sender and only its reply was lost.
-// A refused connection after a lost reply means the sender has exited; that is
-// accepted, with unconfirmed set. An HTTP rejection is an answer, not a loss.
+// ackWithRetry sends the final acknowledgement up to v2Attempts times. An
+// attempt is lost when its request was written and no HTTP status came back.
+// The first row that matches gives the result (see docs/how-it-works.md):
+//
+//	attempts                                     result
+//	an attempt gets 2xx                          confirmed
+//	lost, then 410 or connection refused         unconfirmed: nil error, warning
+//	otherwise, any HTTP status (410 included)    rejected: error
+//	otherwise                                    failed: error
+//
+// A later HTTP status clears an earlier lost attempt: the sender stops
+// listening once it records an ack, so a sender that still answers has not
+// recorded it. A 410 after a rejection means another receiver or a burn.
 func ackWithRetry(ctx context.Context, src chunkSource) (unconfirmed bool, err error) {
 	var wrote atomic.Bool
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteRequest: func(i httptrace.WroteRequestInfo) {
@@ -669,8 +678,8 @@ func ackWithRetry(ctx context.Context, src chunkSource) (unconfirmed bool, err e
 			wrote.Store(true)
 		}
 	}})
-	var lost bool
-	var rejected statusError
+	var lost bool      // an attempt was lost and no HTTP status came after it
+	var rejected error // the latest HTTP status other than 2xx and 410
 	for attempt := range v2Attempts {
 		if attempt > 0 {
 			t := time.NewTimer(v2Backoff << attempt)
@@ -682,24 +691,45 @@ func ackWithRetry(ctx context.Context, src chunkSource) (unconfirmed bool, err e
 			}
 		}
 		wrote.Store(false)
-		if err = src.ack(ctx); err == nil || (attempt > 0 && errors.Is(err, ErrOfferGone)) {
+		err = src.ack(ctx)
+		switch {
+		case err == nil:
 			return false, nil
-		}
-		if errors.Is(err, ErrOfferGone) || ctx.Err() != nil {
+		case ctx.Err() != nil:
 			return false, err
+		case errors.Is(err, ErrOfferGone) || connRefused(err):
+			if lost {
+				return true, nil
+			}
+			if errors.Is(err, ErrOfferGone) {
+				return false, ackRejected(rejected, err)
+			}
+		case httpStatus(err):
+			lost, rejected = false, err
+		case wrote.Load():
+			lost = true
 		}
-		if lost && connRefused(err) {
-			return true, nil
-		}
-		if errors.As(err, &rejected) {
-			continue
-		}
-		lost = lost || wrote.Load()
 	}
-	if rejected != 0 && !errors.Is(err, rejected) {
-		err = fmt.Errorf("sender rejected it with HTTP %d, then: %w", int(rejected), err)
+	return false, ackRejected(rejected, err)
+}
+
+// httpStatus reports whether err carries the sender's HTTP answer.
+func httpStatus(err error) bool {
+	var s statusError
+	return errors.As(err, &s) || errors.Is(err, ErrSenderEncrypted) || errors.Is(err, ErrSenderPlaintext)
+}
+
+// ackRejected names an earlier rejection when the last error is not it.
+func ackRejected(rejected, last error) error {
+	var s statusError
+	switch {
+	case rejected == nil || rejected == last:
+		return last
+	case errors.As(rejected, &s):
+		return fmt.Errorf("sender rejected it with HTTP %d, then: %w", int(s), last)
+	default:
+		return fmt.Errorf("sender rejected it (%v), then: %w", rejected, last)
 	}
-	return false, err
 }
 
 // connRefused reports a refused TCP connection. Windows reports

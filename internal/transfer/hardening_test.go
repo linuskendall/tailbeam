@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -545,30 +546,100 @@ func (a *ackSource) ack(ctx context.Context) error {
 	return err
 }
 
+// ackResult names the outcome of ackWithRetry as in its doc comment.
+func ackResult(unconfirmed bool, err error) string {
+	switch {
+	case err == nil && unconfirmed:
+		return "unconfirmed"
+	case err == nil:
+		return "confirmed"
+	case httpStatus(err) || errors.Is(err, ErrOfferGone) || strings.Contains(err.Error(), "sender rejected it"):
+		return "rejected"
+	default:
+		return "failed"
+	}
+}
+
 func TestAckWithRetry(t *testing.T) {
 	refused := &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
-	for _, tc := range []struct {
-		name        string
-		errs        []error
-		sent        []bool
-		ok          bool
-		unconfirmed bool
-		calls       int
+	// Each step is one attempt: "lost" was written with no reply, "unsent"
+	// failed before the write, "refused" is a refused connection.
+	steps := map[string]struct {
+		err  error
+		sent bool
 	}{
-		{"first try", nil, nil, true, false, 1},
-		{"transient then ok", []error{io.ErrUnexpectedEOF}, nil, true, false, 2},
-		{"reply lost, retry sees 410", []error{io.ErrUnexpectedEOF, ErrOfferGone}, nil, true, false, 2},
-		{"reply lost, sender exited", []error{io.ErrUnexpectedEOF, refused}, []bool{true}, true, true, 2},
-		{"sender gone before the ack", []error{refused, refused, refused}, nil, false, false, 3},
-		{"rejected, then sender exited", []error{statusError(403), refused, refused}, []bool{true}, false, false, 3},
-		{"reply lost, rejected, sender exited", []error{io.ErrUnexpectedEOF, statusError(403), refused}, []bool{true, true}, true, true, 3},
-		{"gone on first try", []error{ErrOfferGone}, nil, false, false, 1},
-		{"always failing", []error{io.EOF, io.EOF, io.EOF}, nil, false, false, 3},
+		"2xx": {nil, true}, "403": {statusError(403), true}, "410": {ErrOfferGone, true},
+		"lost": {io.ErrUnexpectedEOF, true}, "unsent": {io.EOF, false}, "refused": {refused, false},
+	}
+	for _, tc := range []struct {
+		attempts string
+		want     string
+	}{
+		{"2xx", "confirmed"},
+		{"unsent 2xx", "confirmed"},
+		{"403 2xx", "confirmed"},
+		{"lost 2xx", "confirmed"},
+		{"403 403 403", "rejected"},
+		{"403 refused refused", "rejected"},
+		{"403 410", "rejected"},
+		{"410", "rejected"},
+		{"lost 403 refused", "rejected"},
+		{"lost 403 403", "rejected"},
+		{"lost 403 410", "rejected"},
+		{"lost 410", "unconfirmed"},
+		{"lost refused", "unconfirmed"},
+		{"lost unsent refused", "unconfirmed"},
+		{"403 lost refused", "unconfirmed"},
+		{"403 lost 410", "unconfirmed"},
+		{"refused refused refused", "failed"},
+		{"unsent unsent unsent", "failed"},
+		{"lost lost lost", "failed"},
 	} {
-		src := &ackSource{errs: tc.errs, sent: tc.sent}
+		src := &ackSource{}
+		for _, s := range strings.Fields(tc.attempts) {
+			src.errs = append(src.errs, steps[s].err)
+			src.sent = append(src.sent, steps[s].sent)
+		}
+		calls := len(src.errs)
 		unconfirmed, err := ackWithRetry(context.Background(), src)
-		if (err == nil) != tc.ok || unconfirmed != tc.unconfirmed || src.calls != tc.calls {
-			t.Errorf("%s: unconfirmed=%v err=%v calls=%d", tc.name, unconfirmed, err, src.calls)
+		if got := ackResult(unconfirmed, err); got != tc.want || src.calls != calls {
+			t.Errorf("%s: got %s after %d calls (err %v), want %s after %d", tc.attempts, got, src.calls, err, tc.want, calls)
+		}
+	}
+}
+
+// The same rule over HTTP: "drop" reads the request and closes the
+// connection without a reply.
+func TestAckWithRetryHTTP(t *testing.T) {
+	for _, tc := range []struct {
+		replies []string
+		want    string
+	}{
+		{[]string{"204"}, "confirmed"},
+		{[]string{"drop", "204"}, "confirmed"},
+		{[]string{"403", "410"}, "rejected"},
+		{[]string{"403", "403", "403"}, "rejected"},
+		{[]string{"drop", "403", "403"}, "rejected"},
+		{[]string{"drop", "410"}, "unconfirmed"},
+	} {
+		var n atomic.Int32
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reply := tc.replies[min(int(n.Add(1))-1, len(tc.replies)-1)]
+			if reply == "drop" {
+				conn, _, err := http.NewResponseController(w).Hijack()
+				if err == nil {
+					conn.Close()
+				}
+				return
+			}
+			code, _ := strconv.Atoi(reply)
+			w.WriteHeader(code)
+		}))
+		src := &plainSource{c: ts.Client(), base: ts.URL, o: OfferV2{ID: "x"}}
+		unconfirmed, err := ackWithRetry(context.Background(), src)
+		ts.Close()
+		if got := ackResult(unconfirmed, err); got != tc.want || int(n.Load()) != len(tc.replies) {
+			t.Errorf("%v: got %s after %d requests (err %v), want %s", tc.replies, got, n.Load(), err, tc.want)
 		}
 	}
 }
@@ -642,7 +713,7 @@ func TestLostAckReplyAfterSenderExits(t *testing.T) {
 			if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) {
 				t.Fatal("saved file differs")
 			}
-			if !strings.Contains(warn.String(), "warning: the sender exited") {
+			if !strings.Contains(warn.String(), "warning: the acknowledgement reply was lost") {
 				t.Fatalf("no warning: %q", warn.String())
 			}
 		})

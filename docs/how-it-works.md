@@ -45,14 +45,25 @@ adds end-to-end encryption on top. Wire details are in
 
 Downloads go to a private (0600) partial file. Each chunk is checked against
 the manifest's SHA-256 before it is recorded. A complete file is synced and
-hard-linked into place, never replacing an existing file or symlink. The
-receiver then syncs the directory and acknowledges. If the acknowledgement
-fails, the file stays saved and the error gives its path. If an acknowledgement
-was sent but its reply was lost, and the sender then refuses connections because
-it has exited, the receiver succeeds with a warning. A sender that answers with
-an HTTP error has rejected the acknowledgement, so that attempt does not count
-as lost. Nothing downloaded is ever
-executed.
+hard-linked into place, never replacing an existing file or symlink. Nothing
+downloaded is ever executed.
+
+The receiver then syncs the directory and acknowledges, trying up to 3 times.
+The file stays saved whatever the result, and an error gives its path. An
+attempt is *lost* when its request was sent and no HTTP status came back. The
+first row that matches the attempts gives the result:
+
+| Attempts | Result | Exit |
+| --- | --- | --- |
+| An attempt gets 2xx | Confirmed | 0 |
+| Lost, then 410 or connection refused | Unconfirmed | 0, with a warning |
+| Otherwise, any HTTP status, 410 included | Rejected | 1 |
+| Otherwise (no HTTP status at all) | Failed | 1 |
+
+An HTTP status after a lost attempt cancels it. The sender stops listening as
+soon as it records an acknowledgement, so a sender that still answers did not
+record the lost one. A rejection followed by 410 means another receiver
+finished or the offer was burned, so it stays a rejection.
 
 ## Transport
 
