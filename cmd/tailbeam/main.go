@@ -279,7 +279,7 @@ func plaintextProbe(ctx context.Context, c *http.Client, base string, p *tailnet
 		return candidate{}, err
 	}
 	return candidate{p, r.Name, r.Size, c, func(ctx context.Context, dir string, max int64, idle time.Duration, streams int) (string, error) {
-		r.Streams = streams
+		r.Streams, r.Progress = streams, os.Stderr
 		return r.Download(ctx, c, base, p.ID, dir, max, idle)
 	}}, nil
 }
@@ -291,7 +291,7 @@ func e2eProbe(code e2e.Code, self string) probe {
 			return candidate{}, err
 		}
 		return candidate{p, o.Name, o.Size, c, func(ctx context.Context, dir string, max int64, idle time.Duration, streams int) (string, error) {
-			o.Streams = streams
+			o.Streams, o.Progress = streams, os.Stderr
 			return o.Download(ctx, c, base, p.ID, dir, max, idle)
 		}}, nil
 	}

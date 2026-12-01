@@ -738,3 +738,43 @@ func TestV2StateRejectsMismatch(t *testing.T) {
 		t.Fatal("state too large")
 	}
 }
+
+func TestReportProgress(t *testing.T) {
+	old := progressEvery
+	progressEvery = 5 * time.Millisecond
+	defer func() { progressEvery = old }()
+	var done atomic.Int64
+	done.Store(3 << 30)
+	var buf lockedBuffer
+	stop := reportProgress(&buf, 4<<30, &done)
+	time.Sleep(30 * time.Millisecond)
+	stop()
+	if !strings.Contains(buf.String(), "3.0 GiB of 4.0 GiB (75.0%)") {
+		t.Fatalf("progress output %q", buf.String())
+	}
+	reportProgress(nil, 1, &done)() // no writer: no-op
+}
+
+type lockedBuffer struct {
+	mu  chan struct{}
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) lock() {
+	if b.mu == nil {
+		b.mu = make(chan struct{}, 1)
+	}
+	b.mu <- struct{}{}
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.lock()
+	defer func() { <-b.mu }()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.lock()
+	defer func() { <-b.mu }()
+	return b.buf.String()
+}

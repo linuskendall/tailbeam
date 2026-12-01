@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -73,7 +74,9 @@ type Remote struct {
 	// Streams is the number of parallel range requests for the download;
 	// zero means DefaultStreams.
 	Streams int
-	o       OfferV2
+	// Progress, if set, receives a progress line every progressEvery.
+	Progress io.Writer
+	o        OfferV2
 }
 
 // FetchPlainOffer fetches and validates a plaintext offer. An encrypted
@@ -89,7 +92,7 @@ func FetchPlainOffer(ctx context.Context, c *http.Client, base string) (Remote, 
 // Download fetches the offer. idle bounds how long a response may stall;
 // zero uses the default.
 func (r Remote) Download(ctx context.Context, c *http.Client, base, sender, dir string, maxBytes int64, idle time.Duration) (string, error) {
-	return downloadChunked(ctx, r.o, sender, dir, maxBytes, idle, r.Streams, &plainSource{c: c, base: base, o: r.o})
+	return downloadChunked(ctx, r.o, sender, dir, maxBytes, idle, r.Streams, r.Progress, &plainSource{c: c, base: base, o: r.o})
 }
 
 func FetchOfferV2(ctx context.Context, c *http.Client, base string) (OfferV2, error) {
@@ -343,6 +346,8 @@ type v2Fetch struct {
 	inflight int
 	failures int // consecutive failed requests without progress
 	err      error
+
+	verified atomic.Int64 // bytes written and checked against the manifest
 }
 
 // verifyExisting checks a resumed partial file against the manifest and
@@ -405,6 +410,7 @@ func (d *v2Fetch) run(ctx context.Context, rd chunkReader, seg [2]int64) (int64,
 		if !bytes.Equal(h.Sum(nil), d.manifest[i*v2ChunkHashSize:(i+1)*v2ChunkHashSize]) {
 			return i, fmt.Errorf("chunk %d does not match the manifest (source changed or corrupted)", i)
 		}
+		d.verified.Add(n)
 	}
 	return last + 1, nil
 }
@@ -532,7 +538,7 @@ func DownloadV2(ctx context.Context, c *http.Client, base string, o OfferV2, sen
 // DownloadV2Idle is DownloadV2 with a configurable stall timeout per range
 // response; zero uses v2ReadIdle.
 func DownloadV2Idle(ctx context.Context, c *http.Client, base string, o OfferV2, sender, dir string, maxBytes int64, idle time.Duration) (string, error) {
-	return downloadChunked(ctx, o, sender, dir, maxBytes, idle, 0, &plainSource{c: c, base: base, o: o})
+	return downloadChunked(ctx, o, sender, dir, maxBytes, idle, 0, nil, &plainSource{c: c, base: base, o: o})
 }
 
 // downloadChunked is the shared resume, verify and publish logic for both
@@ -542,7 +548,7 @@ func DownloadV2Idle(ctx context.Context, c *http.Client, base string, o OfferV2,
 // once: either as it was written in this run, or (on resume) as it was read
 // back from the partial file before fetching. There is no separate final
 // pass over the whole file.
-func downloadChunked(ctx context.Context, o OfferV2, sender, dir string, maxBytes int64, idle time.Duration, streams int, src chunkSource) (string, error) {
+func downloadChunked(ctx context.Context, o OfferV2, sender, dir string, maxBytes int64, idle time.Duration, streams int, progress io.Writer, src chunkSource) (string, error) {
 	if idle <= 0 {
 		idle = v2ReadIdle
 	}
@@ -604,7 +610,11 @@ func downloadChunked(ctx context.Context, o OfferV2, sender, dir string, maxByte
 	if err := preallocate(f, o.Size); err != nil {
 		return "", fmt.Errorf("preallocate: %w", err)
 	}
-	if err := d.fetch(ctx, present, streams); err != nil {
+	d.verified.Store(o.Size - missing)
+	stopProgress := reportProgress(progress, o.Size, &d.verified)
+	err = d.fetch(ctx, present, streams)
+	stopProgress()
+	if err != nil {
 		return "", fmt.Errorf("%w (partial download kept; rerun receive to resume)", err)
 	}
 	if err := f.Sync(); err != nil {
@@ -654,4 +664,46 @@ func ackWithRetry(ctx context.Context, src chunkSource) error {
 		}
 	}
 	return err
+}
+
+// progressEvery is a variable so tests can shorten it.
+var progressEvery = 5 * time.Second
+
+// reportProgress writes a line to w every progressEvery until stop is called.
+func reportProgress(w io.Writer, total int64, done *atomic.Int64) (stop func()) {
+	if w == nil || total == 0 {
+		return func() {}
+	}
+	quit := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		t := time.NewTicker(progressEvery)
+		defer t.Stop()
+		start, startBytes := time.Now(), done.Load()
+		for {
+			select {
+			case <-quit:
+				return
+			case <-t.C:
+				n := done.Load()
+				rate := float64(n-startBytes) / time.Since(start).Seconds()
+				fmt.Fprintf(w, "  %s of %s (%.1f%%), %s/s\n", humanBytes(n), humanBytes(total), 100*float64(n)/float64(total), humanBytes(int64(rate)))
+			}
+		}
+	}()
+	return func() { close(quit); <-finished }
+}
+
+func humanBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for m := n / unit; m >= unit; m /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }
