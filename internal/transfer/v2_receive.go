@@ -10,11 +10,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -646,34 +648,55 @@ func downloadChunked(ctx context.Context, o OfferV2, sender, dir string, maxByte
 	if err := syncDir(dir); err != nil {
 		return dest, fmt.Errorf("file saved at %s, but syncing the directory failed: %w", dest, err)
 	}
-	if err := ackWithRetry(ctx, src); err != nil {
+	unconfirmed, err := ackWithRetry(ctx, src)
+	if err != nil {
 		return dest, fmt.Errorf("file saved at %s, but acknowledgement failed: %w", dest, err)
+	}
+	if unconfirmed && progress != nil {
+		fmt.Fprintln(progress, "warning: the sender exited before it confirmed the acknowledgement; the file is saved and verified")
 	}
 	return dest, nil
 }
 
 // ackWithRetry sends the final acknowledgement a few times. A 410 on a retry
 // means an earlier attempt reached the sender and only its reply was lost.
-func ackWithRetry(ctx context.Context, src chunkSource) error {
-	var err error
+// A refused connection after an attempt that was sent means the sender has
+// exited; that is accepted, with unconfirmed set.
+func ackWithRetry(ctx context.Context, src chunkSource) (unconfirmed bool, err error) {
+	var sent atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteRequest: func(i httptrace.WroteRequestInfo) {
+		if i.Err == nil {
+			sent.Store(true)
+		}
+	}})
 	for attempt := range v2Attempts {
 		if attempt > 0 {
 			t := time.NewTimer(v2Backoff << attempt)
 			select {
 			case <-ctx.Done():
 				t.Stop()
-				return ctx.Err()
+				return false, ctx.Err()
 			case <-t.C:
 			}
 		}
+		sentBefore := sent.Load()
 		if err = src.ack(ctx); err == nil || (attempt > 0 && errors.Is(err, ErrOfferGone)) {
-			return nil
+			return false, nil
 		}
 		if errors.Is(err, ErrOfferGone) || ctx.Err() != nil {
-			return err
+			return false, err
+		}
+		if sentBefore && connRefused(err) {
+			return true, nil
 		}
 	}
-	return err
+	return false, err
+}
+
+// connRefused reports a refused TCP connection. Windows reports
+// WSAECONNREFUSED (10061), which syscall does not map to ECONNREFUSED.
+func connRefused(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.Errno(10061))
 }
 
 // progressEvery is a variable so tests can shorten it.

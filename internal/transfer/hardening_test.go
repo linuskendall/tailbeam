@@ -11,12 +11,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -523,11 +525,18 @@ func TestAllocatedBytesSeesPreallocation(t *testing.T) {
 type ackSource struct {
 	chunkSource
 	errs  []error
+	sent  []bool // whether each attempt reports its request as written
 	calls int
 }
 
-func (a *ackSource) ack(context.Context) error {
+func (a *ackSource) ack(ctx context.Context) error {
 	a.calls++
+	if len(a.sent) > 0 {
+		if a.sent[0] {
+			httptrace.ContextClientTrace(ctx).WroteRequest(httptrace.WroteRequestInfo{})
+		}
+		a.sent = a.sent[1:]
+	}
 	if len(a.errs) == 0 {
 		return nil
 	}
@@ -537,22 +546,103 @@ func (a *ackSource) ack(context.Context) error {
 }
 
 func TestAckWithRetry(t *testing.T) {
+	refused := &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
 	for _, tc := range []struct {
-		name  string
-		errs  []error
-		ok    bool
-		calls int
+		name        string
+		errs        []error
+		sent        []bool
+		ok          bool
+		unconfirmed bool
+		calls       int
 	}{
-		{"first try", nil, true, 1},
-		{"transient then ok", []error{io.ErrUnexpectedEOF}, true, 2},
-		{"reply lost, retry sees 410", []error{io.ErrUnexpectedEOF, ErrOfferGone}, true, 2},
-		{"gone on first try", []error{ErrOfferGone}, false, 1},
-		{"always failing", []error{io.EOF, io.EOF, io.EOF}, false, 3},
+		{"first try", nil, nil, true, false, 1},
+		{"transient then ok", []error{io.ErrUnexpectedEOF}, nil, true, false, 2},
+		{"reply lost, retry sees 410", []error{io.ErrUnexpectedEOF, ErrOfferGone}, nil, true, false, 2},
+		{"reply lost, sender exited", []error{io.ErrUnexpectedEOF, refused}, []bool{true}, true, true, 2},
+		{"sender gone before the ack", []error{refused, refused, refused}, nil, false, false, 3},
+		{"gone on first try", []error{ErrOfferGone}, nil, false, false, 1},
+		{"always failing", []error{io.EOF, io.EOF, io.EOF}, nil, false, false, 3},
 	} {
-		src := &ackSource{errs: tc.errs}
-		err := ackWithRetry(context.Background(), src)
-		if (err == nil) != tc.ok || src.calls != tc.calls {
-			t.Errorf("%s: err=%v calls=%d", tc.name, err, src.calls)
+		src := &ackSource{errs: tc.errs, sent: tc.sent}
+		unconfirmed, err := ackWithRetry(context.Background(), src)
+		if (err == nil) != tc.ok || unconfirmed != tc.unconfirmed || src.calls != tc.calls {
+			t.Errorf("%s: unconfirmed=%v err=%v calls=%d", tc.name, unconfirmed, err, src.calls)
 		}
+	}
+}
+
+// lostAckReply delivers the first acknowledgement, waits for the sender to
+// stop, then reports the reply as lost.
+type lostAckReply struct {
+	rt      http.RoundTripper
+	stopped <-chan error
+	done    atomic.Bool
+}
+
+func (l *lostAckReply) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := l.rt.RoundTrip(r)
+	if err != nil || !strings.HasSuffix(r.URL.Path, "/ack") && !isAck(r) || l.done.Swap(true) {
+		return resp, err
+	}
+	resp.Body.Close()
+	if err := <-l.stopped; err != nil {
+		return nil, err
+	}
+	return nil, io.ErrUnexpectedEOF
+}
+
+// With a real sender, a lost ack reply is followed by connection refused,
+// because the sender exits after the ack. The receive still succeeds.
+func TestLostAckReplyAfterSenderExits(t *testing.T) {
+	for _, mode := range []string{"plaintext", "e2e"} {
+		t.Run(mode, func(t *testing.T) {
+			data := randomData(2*testChunk+3, 31)
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			stopped := make(chan error, 1)
+			tr := &http.Transport{}
+			defer tr.CloseIdleConnections()
+			c := &http.Client{Transport: &lostAckReply{rt: tr, stopped: stopped}}
+			base := "http://" + l.Addr().String()
+			var warn bytes.Buffer
+			var dest string
+			if mode == "plaintext" {
+				s := senderV2(t, writeSource(t, data), allow)
+				go func() { stopped <- ServeV2(ctx, l, s) }()
+				r, err := FetchPlainOffer(ctx, c, base)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.Progress = &warn
+				dest, err = r.Download(ctx, c, base, testSender, t.TempDir(), 1<<20, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				code := newCode(t)
+				s := senderE2E(t, writeSource(t, data), code, allow)
+				go func() { stopped <- ServeE2E(ctx, l, s) }()
+				o, err := FetchE2EOffer(ctx, c, base, code, testSender, testReceiver)
+				if err != nil {
+					t.Fatal(err)
+				}
+				o.Progress = &warn
+				dest, err = o.Download(ctx, c, base, testSender, t.TempDir(), 1<<20, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) {
+				t.Fatal("saved file differs")
+			}
+			if !strings.Contains(warn.String(), "warning: the sender exited") {
+				t.Fatalf("no warning: %q", warn.String())
+			}
+		})
 	}
 }
