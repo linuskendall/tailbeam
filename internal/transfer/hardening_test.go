@@ -469,3 +469,40 @@ func TestAllocatedBytesSeesPreallocation(t *testing.T) {
 		t.Fatalf("allocated %d, want at least %d", alloc, size)
 	}
 }
+
+type ackSource struct {
+	chunkSource
+	errs  []error
+	calls int
+}
+
+func (a *ackSource) ack(context.Context) error {
+	a.calls++
+	if len(a.errs) == 0 {
+		return nil
+	}
+	err := a.errs[0]
+	a.errs = a.errs[1:]
+	return err
+}
+
+func TestAckWithRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		errs  []error
+		ok    bool
+		calls int
+	}{
+		{"first try", nil, true, 1},
+		{"transient then ok", []error{io.ErrUnexpectedEOF}, true, 2},
+		{"reply lost, retry sees 410", []error{io.ErrUnexpectedEOF, ErrOfferGone}, true, 2},
+		{"gone on first try", []error{ErrOfferGone}, false, 1},
+		{"always failing", []error{io.EOF, io.EOF, io.EOF}, false, 3},
+	} {
+		src := &ackSource{errs: tc.errs}
+		err := ackWithRetry(context.Background(), src)
+		if (err == nil) != tc.ok || src.calls != tc.calls {
+			t.Errorf("%s: err=%v calls=%d", tc.name, err, src.calls)
+		}
+	}
+}

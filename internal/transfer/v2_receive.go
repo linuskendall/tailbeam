@@ -626,8 +626,32 @@ func downloadChunked(ctx context.Context, o OfferV2, sender, dir string, maxByte
 	if err := syncDir(dir); err != nil {
 		return dest, fmt.Errorf("file saved at %s, but syncing the directory failed: %w", dest, err)
 	}
-	if err := src.ack(ctx); err != nil {
+	if err := ackWithRetry(ctx, src); err != nil {
 		return dest, fmt.Errorf("file saved at %s, but acknowledgement failed: %w", dest, err)
 	}
 	return dest, nil
+}
+
+// ackWithRetry sends the final acknowledgement a few times. A 410 on a retry
+// means an earlier attempt reached the sender and only its reply was lost.
+func ackWithRetry(ctx context.Context, src chunkSource) error {
+	var err error
+	for attempt := range v2Attempts {
+		if attempt > 0 {
+			t := time.NewTimer(v2Backoff << attempt)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return ctx.Err()
+			case <-t.C:
+			}
+		}
+		if err = src.ack(ctx); err == nil || (attempt > 0 && errors.Is(err, ErrOfferGone)) {
+			return nil
+		}
+		if errors.Is(err, ErrOfferGone) || ctx.Err() != nil {
+			return err
+		}
+	}
+	return err
 }
