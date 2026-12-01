@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -395,4 +396,46 @@ func TestV2InsufficientSpaceFailsFast(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(dir, "big")); err == nil {
 		t.Fatal("published a file")
 	}
+}
+
+func testOffer(size int64, root string) OfferV2 {
+	return OfferV2{Version: 2, ID: strings.Repeat("a", 64), Name: "example.bin", Size: size, ChunkSize: testChunk, Hash: v2Hash, Root: root}
+}
+
+// A second receive into the same directory must not replace the partial file
+// that a running receive is writing, even for a different offer.
+func TestOpenPartialRefusesConcurrentReceive(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no flock")
+	}
+	dir := t.TempDir()
+	part, state := V2PartialPaths(dir, testSender, "example.bin")
+	a := testOffer(3*testChunk, strings.Repeat("1", 64))
+	f, _, err := openPartial(part, state, a, testSender)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	for _, o := range []OfferV2{a, testOffer(3*testChunk, strings.Repeat("2", 64))} {
+		if g, _, err := openPartial(part, state, o, testSender); !errors.Is(err, errPartialBusy) {
+			if g != nil {
+				g.Close()
+			}
+			t.Fatalf("second openPartial: want errPartialBusy, got %v", err)
+		}
+	}
+	st, err := os.Lstat(part)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fst, _ := f.Stat(); !os.SameFile(st, fst) {
+		t.Fatal("partial file was replaced under a running receive")
+	}
+	// Once the first receive exits, a new offer may replace the stale file.
+	f.Close()
+	g, resumed, err := openPartial(part, state, testOffer(3*testChunk, strings.Repeat("2", 64)), testSender)
+	if err != nil || resumed {
+		t.Fatalf("after release: resumed=%v err=%v", resumed, err)
+	}
+	g.Close()
 }

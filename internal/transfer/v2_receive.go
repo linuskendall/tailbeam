@@ -34,6 +34,8 @@ const (
 // v2Backoff is a variable so tests can shorten it.
 var v2Backoff = time.Second
 
+var errPartialBusy = errors.New("another tailbeam receive is writing this file into the same directory")
+
 type statusError int
 
 func (e statusError) Error() string { return fmt.Sprintf("peer returned HTTP %d", int(e)) }
@@ -214,18 +216,23 @@ func (s *v2State) save(path string) error {
 // openPartial reuses a matching partial file (resumed is true) or starts a
 // new, empty one.
 func openPartial(part, statePath string, o OfferV2, sender string) (f *os.File, resumed bool, err error) {
-	if s := loadV2State(statePath, o, sender); s != nil {
-		if st, err := v2Regular(part); err == nil && st.Size() == o.Size {
-			f, err := os.OpenFile(part, os.O_RDWR, 0)
-			if err != nil {
-				return nil, false, err
-			}
-			if fst, err := f.Stat(); err != nil || !os.SameFile(st, fst) {
-				f.Close()
-				return nil, false, errors.New("partial file changed while opening")
-			}
-			return f, true, nil
+	if st, err := v2Regular(part); err == nil {
+		old, err := os.OpenFile(part, os.O_RDWR, 0)
+		if err != nil {
+			return nil, false, err
 		}
+		if fst, err := old.Stat(); err != nil || !os.SameFile(st, fst) {
+			old.Close()
+			return nil, false, errors.New("partial file changed while opening")
+		}
+		if err := lockPartial(old); err != nil {
+			old.Close()
+			return nil, false, err
+		}
+		if st.Size() == o.Size && loadV2State(statePath, o, sender) != nil {
+			return old, true, nil
+		}
+		defer old.Close() // keep the lock while the stale files are removed
 	}
 	// Stale or mismatched (for example the source changed): start over.
 	// Remove never follows a symlink.
@@ -236,6 +243,10 @@ func openPartial(part, statePath string, o OfferV2, sender string) (f *os.File, 
 	}
 	f, err = os.OpenFile(part, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
+		return nil, false, err
+	}
+	if err := lockPartial(f); err != nil {
+		f.Close()
 		return nil, false, err
 	}
 	if err := f.Truncate(o.Size); err != nil {
@@ -587,8 +598,13 @@ func downloadChunked(ctx context.Context, o OfferV2, sender, dir string, maxByte
 	if err := f.Sync(); err != nil {
 		return "", err
 	}
-	if err := f.Close(); err != nil {
+	// Publish only the inode that was verified; the lock stays held until f closes.
+	fst, err := f.Stat()
+	if err != nil {
 		return "", err
+	}
+	if pst, err := os.Lstat(part); err != nil || !os.SameFile(pst, fst) {
+		return "", fmt.Errorf("partial file %s was replaced during the download; not publishing", part)
 	}
 	if err := os.Link(part, dest); err != nil {
 		return "", fmt.Errorf("publish without overwrite: %w", err)
