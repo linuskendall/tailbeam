@@ -354,7 +354,7 @@ func receive(ctx context.Context, b tailnet.Backend, status *tailnet.Status, hos
 			}
 		}
 		sort.Slice(peers, func(i, j int) bool { return peers[i].ID < peers[j].ID })
-		found, probeErr, fatal := discover(ctx, b, peers, port, fetch)
+		found, probeErr, fatal := discover(ctx, b, peers, port, fetch, pinned != nil)
 		if fatal != nil && len(found) == 0 {
 			return fatal
 		}
@@ -404,9 +404,9 @@ func receive(ctx context.Context, b tailnet.Backend, status *tailnet.Status, hos
 	}
 }
 
-// discover probes peers concurrently. A mode mismatch or a finished offer is
-// fatal: polling again cannot help, and waiting silently would hide it.
-func discover(ctx context.Context, b tailnet.Backend, peers []*tailnet.Node, port int, fetch probe) (found []candidate, lastErr, fatal error) {
+// discover probes peers concurrently. A finished offer is fatal, and so is a
+// mode mismatch from a pinned sender; an unrelated peer must not end discovery.
+func discover(ctx context.Context, b tailnet.Backend, peers []*tailnet.Node, port int, fetch probe, pinned bool) (found []candidate, lastErr, fatal error) {
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 8)
@@ -430,7 +430,7 @@ func discover(ctx context.Context, b tailnet.Backend, peers []*tailnet.Node, por
 			defer mu.Unlock()
 			if err != nil {
 				lastErr = err
-				if errors.Is(err, transfer.ErrModeMismatch) || errors.Is(err, transfer.ErrOfferGone) {
+				if (pinned && errors.Is(err, transfer.ErrModeMismatch)) || errors.Is(err, transfer.ErrOfferGone) {
 					fatal = fmt.Errorf("%s [%s]: %w", p.DNSName, p.ID, err)
 				}
 				if c != nil {
