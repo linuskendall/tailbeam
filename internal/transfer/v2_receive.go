@@ -631,11 +631,18 @@ func downloadChunked(ctx context.Context, o OfferV2, sender, dir string, maxByte
 	if pst, err := os.Lstat(part); err != nil || !os.SameFile(pst, fst) {
 		return "", fmt.Errorf("partial file %s was replaced during the download; not publishing", part)
 	}
+	// Windows cannot remove a file that is still open.
+	if err := f.Close(); err != nil {
+		return "", err
+	}
 	if err := os.Link(part, dest); err != nil {
 		return "", fmt.Errorf("publish without overwrite: %w", err)
 	}
-	os.Remove(statePath)
-	os.Remove(part)
+	for _, p := range []string{statePath, part} {
+		if err := os.Remove(p); err != nil && progress != nil {
+			fmt.Fprintf(progress, "warning: could not remove %s: %v\n", p, err)
+		}
+	}
 	if err := syncDir(dir); err != nil {
 		return dest, fmt.Errorf("file saved at %s, but syncing the directory failed: %w", dest, err)
 	}
