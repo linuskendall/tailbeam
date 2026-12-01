@@ -562,9 +562,12 @@ func downloadChunked(ctx context.Context, o OfferV2, sender, dir string, maxByte
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
-	manifest, err := src.manifest(ctx)
+	// The manifest is small; bound it by the idle timeout like chunk reads.
+	mctx, mcancel := context.WithTimeout(ctx, idle)
+	manifest, err := src.manifest(mctx)
+	mcancel()
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("manifest: %w", err)
 	}
 	part, statePath := V2PartialPaths(dir, sender, o.Name)
 	f, resumed, err := openPartial(part, statePath, o, sender)
