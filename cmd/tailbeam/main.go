@@ -404,8 +404,8 @@ func receive(ctx context.Context, b tailnet.Backend, status *tailnet.Status, hos
 	}
 }
 
-// discover probes peers concurrently. A finished offer is fatal, and so is a
-// mode mismatch from a pinned sender; an unrelated peer must not end discovery.
+// discover probes peers concurrently. A mode mismatch or a finished offer is
+// fatal only from a pinned sender: a 410 does not name the offer it refers to.
 func discover(ctx context.Context, b tailnet.Backend, peers []*tailnet.Node, port int, fetch probe, pinned bool) (found []candidate, lastErr, fatal error) {
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -430,7 +430,7 @@ func discover(ctx context.Context, b tailnet.Backend, peers []*tailnet.Node, por
 			defer mu.Unlock()
 			if err != nil {
 				lastErr = err
-				if (pinned && errors.Is(err, transfer.ErrModeMismatch)) || errors.Is(err, transfer.ErrOfferGone) {
+				if pinned && (errors.Is(err, transfer.ErrModeMismatch) || errors.Is(err, transfer.ErrOfferGone)) {
 					fatal = fmt.Errorf("%s [%s]: %w", p.DNSName, p.ID, err)
 				}
 				if c != nil {
