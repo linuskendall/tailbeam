@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -44,18 +45,40 @@ func receiveTarget(arg string, plaintext bool, getenv func(string) string) (host
 
 // promptCode reads the transfer code from the terminal without echo, allowing
 // a few attempts for typos (the checksum catches them before any network use).
-func promptCode(in *os.File, out io.Writer) (*e2e.Code, error) {
+// Cancelling ctx (Ctrl-C, --deadline) restores the terminal and returns.
+func promptCode(ctx context.Context, in *os.File, out io.Writer) (*e2e.Code, error) {
 	if !isTerminal(in) {
 		return nil, fmt.Errorf("no transfer code: pass SENDER:CODE, set %s, or run receive on a terminal (or use --plaintext on both sides)", codeEnv)
 	}
+	fd := int(in.Fd())
+	saved, err := term.GetState(fd)
+	if err != nil {
+		return nil, err
+	}
+	type result struct {
+		b   []byte
+		err error
+	}
 	for range 3 {
 		fmt.Fprint(out, "Transfer code: ")
-		b, err := term.ReadPassword(int(in.Fd()))
-		fmt.Fprintln(out)
-		if err != nil {
-			return nil, err
+		ch := make(chan result, 1)
+		go func() {
+			b, err := term.ReadPassword(fd)
+			ch <- result{b, err}
+		}()
+		var r result
+		select {
+		case <-ctx.Done():
+			term.Restore(fd, saved)
+			fmt.Fprintln(out)
+			return nil, ctx.Err()
+		case r = <-ch:
 		}
-		c, err := e2e.ParseCode(strings.TrimSpace(string(b)))
+		fmt.Fprintln(out)
+		if r.err != nil {
+			return nil, r.err
+		}
+		c, err := e2e.ParseCode(strings.TrimSpace(string(r.b)))
 		if err == nil {
 			return &c, nil
 		}

@@ -23,11 +23,13 @@ type E2EOffer struct {
 	// Streams is the number of parallel chunk requests; zero means
 	// DefaultStreams.
 	Streams int
-	o       OfferV2
-	sid     string
-	keys    e2e.Keys
-	offerID []byte
-	root    []byte
+	// Progress, if set, receives a progress line every progressEvery.
+	Progress io.Writer
+	o        OfferV2
+	sid      string
+	keys     e2e.Keys
+	offerID  []byte
+	root     []byte
 }
 
 func e2eRequest(ctx context.Context, c *http.Client, method, u string, body []byte, want int) (*http.Response, error) {
@@ -116,7 +118,7 @@ func FetchE2EOffer(ctx context.Context, c *http.Client, base string, code e2e.Co
 // chunks of an earlier attempt (in either mode) with the same sender, name and
 // root. sender is the sender's stable node ID.
 func (e *E2EOffer) Download(ctx context.Context, c *http.Client, base, sender, dir string, maxBytes int64, idle time.Duration) (string, error) {
-	return downloadChunked(ctx, e.o, sender, dir, maxBytes, idle, e.Streams, &e2eSource{e: e, c: c, base: base})
+	return downloadChunked(ctx, e.o, sender, dir, maxBytes, idle, e.Streams, e.Progress, &e2eSource{e: e, c: c, base: base})
 }
 
 type e2eSource struct {

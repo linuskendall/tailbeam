@@ -136,9 +136,10 @@ ad_ack     = "tailbeam-e2e-v1 ack" ‖ lp(offer) ‖ lp(root)
   - the oldest pending handshake is evicted beyond 8.
 - After **3** failures the offer is **burned**: every request gets 410 and
   `send` exits with "offer burned after 3 failed transfer-code attempts". A
-  receiver that sees 410 stops instead of polling.
+  receiver that named the sender and sees 410 stops instead of polling. A
+  bare-code receive keeps looking, because the 410 does not name the offer.
 - A well-formed code for another offer derives another offer ID, gets a plain
-  404 and does not count.
+  404 (410 once this offer is finished) and does not count.
 
 **Mode mismatch.** After the gates, a sender answers unknown paths with
 `X-Tailbeam-Mode: e2e` or `plaintext`:

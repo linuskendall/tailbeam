@@ -47,8 +47,12 @@ Downloads go to a private (0600) partial file. Each chunk is checked against
 the manifest's SHA-256 before it is recorded. A complete file is synced and
 hard-linked into place, never replacing an existing file or symlink. The
 receiver then syncs the directory and acknowledges. If the acknowledgement
-fails, the file stays saved and the error gives its path. Nothing downloaded is
-ever executed.
+fails, the file stays saved and the error gives its path. If an acknowledgement
+was sent but its reply was lost, and the sender then refuses connections because
+it has exited, the receiver succeeds with a warning. A sender that answers with
+an HTTP error has rejected the acknowledgement, so that attempt does not count
+as lost. Nothing downloaded is ever
+executed.
 
 ## Transport
 

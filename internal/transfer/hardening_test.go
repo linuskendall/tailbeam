@@ -11,11 +11,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -394,5 +397,337 @@ func TestV2InsufficientSpaceFailsFast(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(dir, "big")); err == nil {
 		t.Fatal("published a file")
+	}
+}
+
+func testOffer(size int64, root string) OfferV2 {
+	return OfferV2{Version: 2, ID: strings.Repeat("a", 64), Name: "example.bin", Size: size, ChunkSize: testChunk, Hash: v2Hash, Root: root}
+}
+
+// A second receive of the same name into the same directory must wait for
+// nothing and touch nothing: it fails before it looks at the partial file.
+func TestLockDestRefusesSecondReceive(t *testing.T) {
+	path := v2LockPath(t.TempDir(), "example.bin")
+	l, err := lockDest(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g, err := lockDest(path); !errors.Is(err, errPartialBusy) {
+		if g != nil {
+			unlockDest(g)
+		}
+		t.Fatalf("second lockDest: want errPartialBusy, got %v", err)
+	}
+	unlockDest(l)
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("lock file left behind: %v", err)
+	}
+	l, err = lockDest(path)
+	if err != nil {
+		t.Fatalf("after release: %v", err)
+	}
+	unlockDest(l)
+}
+
+// Fresh receives that start together: exactly one downloads and publishes,
+// and the others fail without removing its partial file.
+func TestConcurrentFreshReceivesKeepOnePartial(t *testing.T) {
+	data := randomData(3*testChunk, 11)
+	s := senderV2(t, writeSource(t, data), allow)
+	for iter := range 50 {
+		release := make(chan struct{})
+		ts := intercepted(t, s, func(w http.ResponseWriter, r *http.Request) bool {
+			if isAck(r) { // keep the shared offer open for the next iteration
+				w.WriteHeader(http.StatusNoContent)
+				return true
+			}
+			if isFile(r) {
+				<-release
+			}
+			return false
+		})
+		dir := t.TempDir()
+		const n = 4
+		start := make(chan struct{})
+		results := make(chan error, n)
+		for range n {
+			go func() {
+				<-start
+				_, err := plainDownload(context.Background(), ts, dir, 1<<20, 0)
+				results <- err
+			}()
+		}
+		close(start)
+		var errs []error
+		timeout := time.After(5 * time.Second)
+	wait:
+		for len(errs) < n-1 {
+			select {
+			case err := <-results:
+				errs = append(errs, err)
+			case <-timeout:
+				break wait
+			}
+		}
+		close(release)
+		for len(errs) < n {
+			errs = append(errs, <-results)
+		}
+		ok := 0
+		for _, err := range errs {
+			switch {
+			case err == nil:
+				ok++
+			case !errors.Is(err, errPartialBusy):
+				t.Fatalf("iteration %d: %v", iter, err)
+			}
+		}
+		if ok != 1 {
+			t.Fatalf("iteration %d: %d receives succeeded", iter, ok)
+		}
+		if got, _ := os.ReadFile(filepath.Join(dir, "example.bin")); !bytes.Equal(got, data) {
+			t.Fatalf("iteration %d: published file differs", iter)
+		}
+		onlyEntry(t, dir, "example.bin")
+	}
+}
+
+// Blocks reserved by preallocate count as already allocated, so a resume does
+// not ask for the same space twice.
+func TestAllocatedBytesSeesPreallocation(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("linux only")
+	}
+	f, err := os.Create(filepath.Join(t.TempDir(), "p"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	const size = 8 << 20
+	if err := f.Truncate(size); err != nil {
+		t.Fatal(err)
+	}
+	if err := preallocate(f, size); err != nil {
+		t.Fatal(err)
+	}
+	alloc, ok := allocatedBytes(f)
+	if !ok {
+		t.Fatal("allocatedBytes unavailable on linux")
+	}
+	if alloc == 0 {
+		t.Skip("filesystem ignores fallocate")
+	}
+	if alloc < size {
+		t.Fatalf("allocated %d, want at least %d", alloc, size)
+	}
+}
+
+type ackSource struct {
+	chunkSource
+	errs  []error
+	sent  []bool // whether each attempt reports its request as written
+	calls int
+}
+
+func (a *ackSource) ack(ctx context.Context) error {
+	a.calls++
+	if len(a.sent) > 0 {
+		if a.sent[0] {
+			httptrace.ContextClientTrace(ctx).WroteRequest(httptrace.WroteRequestInfo{})
+		}
+		a.sent = a.sent[1:]
+	}
+	if len(a.errs) == 0 {
+		return nil
+	}
+	err := a.errs[0]
+	a.errs = a.errs[1:]
+	return err
+}
+
+func TestAckWithRetry(t *testing.T) {
+	refused := &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
+	for _, tc := range []struct {
+		name        string
+		errs        []error
+		sent        []bool
+		ok          bool
+		unconfirmed bool
+		calls       int
+	}{
+		{"first try", nil, nil, true, false, 1},
+		{"transient then ok", []error{io.ErrUnexpectedEOF}, nil, true, false, 2},
+		{"reply lost, retry sees 410", []error{io.ErrUnexpectedEOF, ErrOfferGone}, nil, true, false, 2},
+		{"reply lost, sender exited", []error{io.ErrUnexpectedEOF, refused}, []bool{true}, true, true, 2},
+		{"sender gone before the ack", []error{refused, refused, refused}, nil, false, false, 3},
+		{"rejected, then sender exited", []error{statusError(403), refused, refused}, []bool{true}, false, false, 3},
+		{"reply lost, rejected, sender exited", []error{io.ErrUnexpectedEOF, statusError(403), refused}, []bool{true, true}, true, true, 3},
+		{"gone on first try", []error{ErrOfferGone}, nil, false, false, 1},
+		{"always failing", []error{io.EOF, io.EOF, io.EOF}, nil, false, false, 3},
+	} {
+		src := &ackSource{errs: tc.errs, sent: tc.sent}
+		unconfirmed, err := ackWithRetry(context.Background(), src)
+		if (err == nil) != tc.ok || unconfirmed != tc.unconfirmed || src.calls != tc.calls {
+			t.Errorf("%s: unconfirmed=%v err=%v calls=%d", tc.name, unconfirmed, err, src.calls)
+		}
+	}
+}
+
+// lostAckReply delivers the first acknowledgement, waits for the sender to
+// stop, then reports the reply as lost.
+type lostAckReply struct {
+	rt      http.RoundTripper
+	stopped <-chan error
+	done    atomic.Bool
+}
+
+func (l *lostAckReply) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := l.rt.RoundTrip(r)
+	if err != nil || !strings.HasSuffix(r.URL.Path, "/ack") && !isAck(r) || l.done.Swap(true) {
+		return resp, err
+	}
+	resp.Body.Close()
+	if err := <-l.stopped; err != nil {
+		return nil, err
+	}
+	return nil, io.ErrUnexpectedEOF
+}
+
+// With a real sender, a lost ack reply is followed by connection refused,
+// because the sender exits after the ack. The receive still succeeds.
+func TestLostAckReplyAfterSenderExits(t *testing.T) {
+	for _, mode := range []string{"plaintext", "e2e"} {
+		t.Run(mode, func(t *testing.T) {
+			data := randomData(2*testChunk+3, 31)
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			stopped := make(chan error, 1)
+			tr := &http.Transport{}
+			defer tr.CloseIdleConnections()
+			c := &http.Client{Transport: &lostAckReply{rt: tr, stopped: stopped}}
+			base := "http://" + l.Addr().String()
+			var warn bytes.Buffer
+			var dest string
+			if mode == "plaintext" {
+				s := senderV2(t, writeSource(t, data), allow)
+				go func() { stopped <- ServeV2(ctx, l, s) }()
+				r, err := FetchPlainOffer(ctx, c, base)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.Progress = &warn
+				dest, err = r.Download(ctx, c, base, testSender, t.TempDir(), 1<<20, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				code := newCode(t)
+				s := senderE2E(t, writeSource(t, data), code, allow)
+				go func() { stopped <- ServeE2E(ctx, l, s) }()
+				o, err := FetchE2EOffer(ctx, c, base, code, testSender, testReceiver)
+				if err != nil {
+					t.Fatal(err)
+				}
+				o.Progress = &warn
+				dest, err = o.Download(ctx, c, base, testSender, t.TempDir(), 1<<20, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) {
+				t.Fatal("saved file differs")
+			}
+			if !strings.Contains(warn.String(), "warning: the sender exited") {
+				t.Fatalf("no warning: %q", warn.String())
+			}
+		})
+	}
+}
+
+// rejectAck makes the sender answer the first acknowledgement with 403, then
+// stops the sender before the reply reaches the receiver.
+type rejectAck struct {
+	rt     http.RoundTripper
+	reject *atomic.Bool
+	stop   func()
+	done   atomic.Bool
+}
+
+func (a *rejectAck) RoundTrip(r *http.Request) (*http.Response, error) {
+	ack := strings.HasSuffix(r.URL.Path, "/ack") || isAck(r)
+	if !ack || a.done.Swap(true) {
+		return a.rt.RoundTrip(r)
+	}
+	a.reject.Store(true)
+	resp, err := a.rt.RoundTrip(r)
+	a.stop()
+	return resp, err
+}
+
+// A sender that rejects the acknowledgement and then exits never recorded it,
+// so the receive must fail even though the file is saved.
+func TestRejectedAckThenSenderExits(t *testing.T) {
+	for _, mode := range []string{"plaintext", "e2e"} {
+		t.Run(mode, func(t *testing.T) {
+			data := randomData(2*testChunk+3, 37)
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			sctx, scancel := context.WithCancel(ctx)
+			defer scancel()
+			var reject atomic.Bool
+			auth := func(context.Context, string) error {
+				if reject.Load() {
+					return errors.New("identity changed")
+				}
+				return nil
+			}
+			stopped := make(chan error, 1)
+			tr := &http.Transport{}
+			defer tr.CloseIdleConnections()
+			c := &http.Client{Transport: &rejectAck{rt: tr, reject: &reject, stop: func() { scancel(); <-stopped }}}
+			base := "http://" + l.Addr().String()
+			var warn bytes.Buffer
+			dir := t.TempDir()
+			if mode == "plaintext" {
+				s := senderV2(t, writeSource(t, data), auth)
+				go func() { stopped <- ServeV2(sctx, l, s) }()
+				r, err := FetchPlainOffer(ctx, c, base)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.Progress = &warn
+				_, err = r.Download(ctx, c, base, testSender, dir, 1<<20, 0)
+				if err == nil || !strings.Contains(err.Error(), "rejected it with HTTP 403") {
+					t.Fatalf("err = %v, warnings %q", err, warn.String())
+				}
+			} else {
+				code := newCode(t)
+				s := senderE2E(t, writeSource(t, data), code, auth)
+				go func() { stopped <- ServeE2E(sctx, l, s) }()
+				o, err := FetchE2EOffer(ctx, c, base, code, testSender, testReceiver)
+				if err != nil {
+					t.Fatal(err)
+				}
+				o.Progress = &warn
+				_, err = o.Download(ctx, c, base, testSender, dir, 1<<20, 0)
+				if err == nil || !strings.Contains(err.Error(), "rejected it with HTTP 403") {
+					t.Fatalf("err = %v, warnings %q", err, warn.String())
+				}
+			}
+			// The file itself was verified chunk by chunk and stays published.
+			if got, _ := os.ReadFile(filepath.Join(dir, "example.bin")); !bytes.Equal(got, data) {
+				t.Fatal("saved file differs")
+			}
+		})
 	}
 }
