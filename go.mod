@@ -2,6 +2,9 @@ module github.com/linuskendall/tailbeam
 
 go 1.27.1
 
+// Release builds use the newest patch release (stdlib security fixes).
+toolchain go1.27.4
+
 require (
 	github.com/flynn/noise v1.1.0
 	golang.org/x/crypto v0.57.0
