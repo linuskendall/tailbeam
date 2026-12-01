@@ -563,7 +563,7 @@ func downloadChunked(ctx context.Context, o OfferV2, sender, dir string, maxByte
 		return "", errors.New("missing sender identity")
 	}
 	if maxBytes < 0 || o.Size > maxBytes {
-		return "", errors.New("file exceeds --max-bytes")
+		return "", fmt.Errorf("file is %d bytes, more than --max-bytes %d", o.Size, maxBytes)
 	}
 	dest := filepath.Join(dir, o.Name)
 	if _, err := os.Lstat(dest); err == nil {
