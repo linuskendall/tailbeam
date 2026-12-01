@@ -351,6 +351,7 @@ func (d *v2Fetch) verifyExisting(ctx context.Context) ([]bool, error) {
 	present := make([]bool, o.chunks())
 	var list []int64
 	if regions, ok := dataRegions(d.f, o.Size); ok {
+		list = []int64{} // non-nil: v2HashInto treats nil as every chunk
 		for _, r := range regions {
 			for i := r[0] / cs; i*cs < r[1]; i++ {
 				if !present[i] {
