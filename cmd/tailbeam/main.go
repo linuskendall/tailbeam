@@ -22,6 +22,8 @@ import (
 // version is set at release build time with -ldflags "-X main.version=...".
 var version = "dev"
 
+const defaultMaxBytes = 1 << 30
+
 const usage = `tailbeam: single-file transfers authenticated by Tailscale
 
   tailbeam send [flags] FILE DESTINATION
@@ -96,7 +98,7 @@ func run(ctx context.Context, args []string) error {
 		idle = fs.Duration("idle-timeout", 5*time.Minute, "abort a download when no bytes arrive for this long")
 		yes = fs.Bool("yes", false, "skip the confirmation prompt")
 		dir = fs.String("dir", ".", "existing output directory")
-		max = fs.Int64("max-bytes", 1<<30, "maximum accepted file size")
+		max = fs.Int64("max-bytes", defaultMaxBytes, "maximum accepted file size")
 		streams = fs.Int("streams", transfer.DefaultStreams, "parallel range requests per download, 1..8")
 	}
 	if err := fs.Parse(args[1:]); err != nil {
@@ -133,16 +135,17 @@ func run(ctx context.Context, args []string) error {
 		if fromArgs {
 			fmt.Fprintln(os.Stderr, "warning: a code on the command line is visible to other local users (ps); prefer TAILBEAM_CODE or the prompt")
 		}
-		if code == nil && !*plaintext {
-			if code, err = promptCode(os.Stdin, os.Stderr); err != nil {
-				return err
-			}
-		}
 	}
 	if *deadline > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, *deadline)
 		defer cancel()
+	}
+	if mode == "receive" && code == nil && !*plaintext {
+		var err error
+		if code, err = promptCode(ctx, os.Stdin, os.Stderr); err != nil {
+			return err
+		}
 	}
 	b := tailnet.NewLocal(*socket)
 	sctx, scancel := context.WithTimeout(ctx, *timeout)
@@ -184,6 +187,15 @@ func portFlag(port int) string {
 	return fmt.Sprintf("--port %d ", port)
 }
 
+// maxBytesFlag names the --max-bytes the receiver needs for a file larger
+// than its default limit.
+func maxBytesFlag(size int64) string {
+	if size <= defaultMaxBytes {
+		return ""
+	}
+	return fmt.Sprintf("--max-bytes %d ", size)
+}
+
 var errWaitTimeout = errors.New("wait timeout")
 
 // waitForReceiver bounds ctx by timeout until started is closed; after that an
@@ -222,7 +234,7 @@ func sendV2(ctx context.Context, status *tailnet.Status, peer *tailnet.Node, ip,
 	ctx, stop := waitForReceiver(ctx, timeout, s.Started())
 	defer stop()
 	fmt.Fprintf(os.Stderr, "Offering %q (%d bytes, plaintext, resumable) to %q [%s] only.\n", s.Offer.Name, s.Offer.Size, peer.DNSName, peer.ID)
-	fmt.Fprintf(os.Stderr, "On that host run: tailbeam receive --plaintext %s%s\n", portFlag(port), status.Self.ID)
+	fmt.Fprintf(os.Stderr, "On that host run: tailbeam receive --plaintext %s%s%s\n", portFlag(port), maxBytesFlag(s.Offer.Size), status.Self.ID)
 	if err := transfer.ServeV2(ctx, l, s); err != nil {
 		return serveErr(ctx, err, timeout)
 	}
@@ -249,8 +261,8 @@ func sendE2E(ctx context.Context, status *tailnet.Status, peer *tailnet.Node, ip
 	defer stop()
 	fmt.Fprintf(os.Stderr, "Offering %q (%d bytes, end-to-end encrypted, resumable) to %q [%s] only.\n", s.Name(), s.Size(), peer.DNSName, peer.ID)
 	fmt.Fprintf(os.Stderr, "Transfer code: %s\n", code)
-	fmt.Fprintf(os.Stderr, "On that host run: tailbeam receive %s%s:%s\n", portFlag(port), status.Self.ID, code)
-	fmt.Fprintf(os.Stderr, "  (or run tailbeam receive %s%s and enter the code at the prompt)\n", portFlag(port), status.Self.ID)
+	fmt.Fprintf(os.Stderr, "On that host run: tailbeam receive %s%s%s:%s\n", portFlag(port), maxBytesFlag(s.Size()), status.Self.ID, code)
+	fmt.Fprintf(os.Stderr, "  (or run tailbeam receive %s%s%s and enter the code at the prompt)\n", portFlag(port), maxBytesFlag(s.Size()), status.Self.ID)
 	if err := transfer.ServeE2E(ctx, l, s); err != nil {
 		return serveErr(ctx, err, timeout)
 	}
@@ -279,7 +291,7 @@ func plaintextProbe(ctx context.Context, c *http.Client, base string, p *tailnet
 		return candidate{}, err
 	}
 	return candidate{p, r.Name, r.Size, c, func(ctx context.Context, dir string, max int64, idle time.Duration, streams int) (string, error) {
-		r.Streams = streams
+		r.Streams, r.Progress = streams, os.Stderr
 		return r.Download(ctx, c, base, p.ID, dir, max, idle)
 	}}, nil
 }
@@ -291,7 +303,7 @@ func e2eProbe(code e2e.Code, self string) probe {
 			return candidate{}, err
 		}
 		return candidate{p, o.Name, o.Size, c, func(ctx context.Context, dir string, max int64, idle time.Duration, streams int) (string, error) {
-			o.Streams = streams
+			o.Streams, o.Progress = streams, os.Stderr
 			return o.Download(ctx, c, base, p.ID, dir, max, idle)
 		}}, nil
 	}
@@ -342,7 +354,7 @@ func receive(ctx context.Context, b tailnet.Backend, status *tailnet.Status, hos
 			}
 		}
 		sort.Slice(peers, func(i, j int) bool { return peers[i].ID < peers[j].ID })
-		found, probeErr, fatal := discover(ctx, b, peers, port, fetch)
+		found, probeErr, fatal := discover(ctx, b, peers, port, fetch, pinned != nil)
 		if fatal != nil && len(found) == 0 {
 			return fatal
 		}
@@ -359,6 +371,9 @@ func receive(ctx context.Context, b tailnet.Backend, status *tailnet.Status, hos
 			c := found[0]
 			defer c.close()
 			stopWait()
+			if c.size > max {
+				return fmt.Errorf("%q is %d bytes, more than --max-bytes %d; rerun receive with --max-bytes %d", c.name, c.size, max, c.size)
+			}
 			if !yes {
 				ok, err := accept(parent, os.Stdin, os.Stderr, c.peer.DNSName, c.peer.ID, c.name, c.size)
 				if err != nil {
@@ -390,8 +405,8 @@ func receive(ctx context.Context, b tailnet.Backend, status *tailnet.Status, hos
 }
 
 // discover probes peers concurrently. A mode mismatch or a finished offer is
-// fatal: polling again cannot help, and waiting silently would hide it.
-func discover(ctx context.Context, b tailnet.Backend, peers []*tailnet.Node, port int, fetch probe) (found []candidate, lastErr, fatal error) {
+// fatal only from a pinned sender: a 410 does not name the offer it refers to.
+func discover(ctx context.Context, b tailnet.Backend, peers []*tailnet.Node, port int, fetch probe, pinned bool) (found []candidate, lastErr, fatal error) {
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 8)
@@ -415,7 +430,7 @@ func discover(ctx context.Context, b tailnet.Backend, peers []*tailnet.Node, por
 			defer mu.Unlock()
 			if err != nil {
 				lastErr = err
-				if errors.Is(err, transfer.ErrModeMismatch) || errors.Is(err, transfer.ErrOfferGone) {
+				if pinned && (errors.Is(err, transfer.ErrModeMismatch) || errors.Is(err, transfer.ErrOfferGone)) {
 					fatal = fmt.Errorf("%s [%s]: %w", p.DNSName, p.ID, err)
 				}
 				if c != nil {

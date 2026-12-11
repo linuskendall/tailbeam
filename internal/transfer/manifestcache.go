@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -52,12 +53,18 @@ func manifestCacheEntry(dir string, st os.FileInfo, chunk int64) (path string, k
 
 // loadManifest returns a cached manifest of the expected length, or nil.
 func loadManifest(path string, key []byte, want int64) []byte {
-	b, err := os.ReadFile(path)
+	head := append([]byte(manifestCacheMagic), key...)
+	// Check the size before reading, so a bad entry cannot exhaust memory.
+	if st, err := os.Lstat(path); err != nil || !st.Mode().IsRegular() || st.Size() != int64(len(head))+want {
+		return nil
+	}
+	f, err := os.Open(path)
 	if err != nil {
 		return nil
 	}
-	head := append([]byte(manifestCacheMagic), key...)
-	if !bytes.HasPrefix(b, head) || int64(len(b)-len(head)) != want {
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, int64(len(head))+want+1))
+	if err != nil || !bytes.HasPrefix(b, head) || int64(len(b)-len(head)) != want {
 		return nil
 	}
 	now := time.Now()

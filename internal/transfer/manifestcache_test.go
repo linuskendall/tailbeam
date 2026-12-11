@@ -72,3 +72,20 @@ func senderCached(t *testing.T, path, cache string) *SenderV2 {
 	t.Cleanup(func() { s.Close() })
 	return s
 }
+
+func TestLoadManifestRejectsOversizedEntry(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "entry")
+	key := []byte("k\n")
+	if err := os.WriteFile(p, append(append([]byte(manifestCacheMagic), key...), make([]byte, 64+1)...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if loadManifest(p, key, 64) != nil {
+		t.Fatal("accepted an entry of the wrong size")
+	}
+	if err := os.WriteFile(p, append(append([]byte(manifestCacheMagic), key...), make([]byte, 64)...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if loadManifest(p, key, 64) == nil {
+		t.Fatal("rejected a valid entry")
+	}
+}

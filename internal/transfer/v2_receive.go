@@ -10,10 +10,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -33,6 +36,8 @@ const (
 
 // v2Backoff is a variable so tests can shorten it.
 var v2Backoff = time.Second
+
+var errPartialBusy = errors.New("another tailbeam receive is writing this file into the same directory")
 
 type statusError int
 
@@ -56,6 +61,9 @@ func v2Request(ctx context.Context, c *http.Client, method, url, rangeHeader str
 		if err := modeError(resp, modeE2E); err != nil {
 			return nil, err
 		}
+		if resp.StatusCode == http.StatusGone {
+			return nil, ErrOfferGone
+		}
 		return nil, statusError(resp.StatusCode)
 	}
 	return resp, nil
@@ -68,7 +76,9 @@ type Remote struct {
 	// Streams is the number of parallel range requests for the download;
 	// zero means DefaultStreams.
 	Streams int
-	o       OfferV2
+	// Progress, if set, receives a progress line every progressEvery.
+	Progress io.Writer
+	o        OfferV2
 }
 
 // FetchPlainOffer fetches and validates a plaintext offer. An encrypted
@@ -84,7 +94,7 @@ func FetchPlainOffer(ctx context.Context, c *http.Client, base string) (Remote, 
 // Download fetches the offer. idle bounds how long a response may stall;
 // zero uses the default.
 func (r Remote) Download(ctx context.Context, c *http.Client, base, sender, dir string, maxBytes int64, idle time.Duration) (string, error) {
-	return downloadChunked(ctx, r.o, sender, dir, maxBytes, idle, r.Streams, &plainSource{c: c, base: base, o: r.o})
+	return downloadChunked(ctx, r.o, sender, dir, maxBytes, idle, r.Streams, r.Progress, &plainSource{c: c, base: base, o: r.o})
 }
 
 func FetchOfferV2(ctx context.Context, c *http.Client, base string) (OfferV2, error) {
@@ -157,6 +167,13 @@ func V2PartialPaths(dir, sender, name string) (part, state string) {
 	return base + ".part", base + ".state"
 }
 
+// v2LockPath names the lock file that a receive of name into dir holds from
+// before it checks the destination until it returns.
+func v2LockPath(dir, name string) string {
+	k := sha256.Sum256([]byte(name))
+	return filepath.Join(dir, ".tailbeam-v2-"+hex.EncodeToString(k[:16])+".lock")
+}
+
 func v2Regular(path string) (os.FileInfo, error) {
 	st, err := os.Lstat(path)
 	if err != nil {
@@ -212,20 +229,18 @@ func (s *v2State) save(path string) error {
 }
 
 // openPartial reuses a matching partial file (resumed is true) or starts a
-// new, empty one.
+// new, empty one. The caller holds the lock from v2LockPath.
 func openPartial(part, statePath string, o OfferV2, sender string) (f *os.File, resumed bool, err error) {
-	if s := loadV2State(statePath, o, sender); s != nil {
-		if st, err := v2Regular(part); err == nil && st.Size() == o.Size {
-			f, err := os.OpenFile(part, os.O_RDWR, 0)
-			if err != nil {
-				return nil, false, err
-			}
-			if fst, err := f.Stat(); err != nil || !os.SameFile(st, fst) {
-				f.Close()
-				return nil, false, errors.New("partial file changed while opening")
-			}
-			return f, true, nil
+	if st, err := v2Regular(part); err == nil && st.Size() == o.Size && loadV2State(statePath, o, sender) != nil {
+		old, err := os.OpenFile(part, os.O_RDWR, 0)
+		if err != nil {
+			return nil, false, err
 		}
+		if fst, err := old.Stat(); err != nil || !os.SameFile(st, fst) {
+			old.Close()
+			return nil, false, errors.New("partial file changed while opening")
+		}
+		return old, true, nil
 	}
 	// Stale or mismatched (for example the source changed): start over.
 	// Remove never follows a symlink.
@@ -329,6 +344,8 @@ type v2Fetch struct {
 	inflight int
 	failures int // consecutive failed requests without progress
 	err      error
+
+	verified atomic.Int64 // bytes written and checked against the manifest
 }
 
 // verifyExisting checks a resumed partial file against the manifest and
@@ -340,6 +357,7 @@ func (d *v2Fetch) verifyExisting(ctx context.Context) ([]bool, error) {
 	present := make([]bool, o.chunks())
 	var list []int64
 	if regions, ok := dataRegions(d.f, o.Size); ok {
+		list = []int64{} // non-nil: v2HashInto treats nil as every chunk
 		for _, r := range regions {
 			for i := r[0] / cs; i*cs < r[1]; i++ {
 				if !present[i] {
@@ -390,6 +408,7 @@ func (d *v2Fetch) run(ctx context.Context, rd chunkReader, seg [2]int64) (int64,
 		if !bytes.Equal(h.Sum(nil), d.manifest[i*v2ChunkHashSize:(i+1)*v2ChunkHashSize]) {
 			return i, fmt.Errorf("chunk %d does not match the manifest (source changed or corrupted)", i)
 		}
+		d.verified.Add(n)
 	}
 	return last + 1, nil
 }
@@ -517,7 +536,7 @@ func DownloadV2(ctx context.Context, c *http.Client, base string, o OfferV2, sen
 // DownloadV2Idle is DownloadV2 with a configurable stall timeout per range
 // response; zero uses v2ReadIdle.
 func DownloadV2Idle(ctx context.Context, c *http.Client, base string, o OfferV2, sender, dir string, maxBytes int64, idle time.Duration) (string, error) {
-	return downloadChunked(ctx, o, sender, dir, maxBytes, idle, 0, &plainSource{c: c, base: base, o: o})
+	return downloadChunked(ctx, o, sender, dir, maxBytes, idle, 0, nil, &plainSource{c: c, base: base, o: o})
 }
 
 // downloadChunked is the shared resume, verify and publish logic for both
@@ -527,7 +546,7 @@ func DownloadV2Idle(ctx context.Context, c *http.Client, base string, o OfferV2,
 // once: either as it was written in this run, or (on resume) as it was read
 // back from the partial file before fetching. There is no separate final
 // pass over the whole file.
-func downloadChunked(ctx context.Context, o OfferV2, sender, dir string, maxBytes int64, idle time.Duration, streams int, src chunkSource) (string, error) {
+func downloadChunked(ctx context.Context, o OfferV2, sender, dir string, maxBytes int64, idle time.Duration, streams int, progress io.Writer, src chunkSource) (string, error) {
 	if idle <= 0 {
 		idle = v2ReadIdle
 	}
@@ -542,17 +561,27 @@ func downloadChunked(ctx context.Context, o OfferV2, sender, dir string, maxByte
 		return "", errors.New("missing sender identity")
 	}
 	if maxBytes < 0 || o.Size > maxBytes {
-		return "", errors.New("file exceeds --max-bytes")
+		return "", fmt.Errorf("file is %d bytes, more than --max-bytes %d", o.Size, maxBytes)
 	}
+	// One receive per destination name, so no other receive can remove or
+	// replace this one's partial file.
+	lock, err := lockDest(v2LockPath(dir, o.Name))
+	if err != nil {
+		return "", err
+	}
+	defer unlockDest(lock)
 	dest := filepath.Join(dir, o.Name)
 	if _, err := os.Lstat(dest); err == nil {
 		return "", fmt.Errorf("destination already exists: %s", dest)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
-	manifest, err := src.manifest(ctx)
+	// The manifest is small; bound it by the idle timeout like chunk reads.
+	mctx, mcancel := context.WithTimeout(ctx, idle)
+	manifest, err := src.manifest(mctx)
+	mcancel()
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("manifest: %w", err)
 	}
 	part, statePath := V2PartialPaths(dir, sender, o.Name)
 	f, resumed, err := openPartial(part, statePath, o, sender)
@@ -573,33 +602,180 @@ func downloadChunked(ctx context.Context, o OfferV2, sender, dir string, maxByte
 			missing += o.chunkLen(i)
 		}
 	}
+	// Blocks reserved by an earlier preallocate need no new space on resume.
+	need := missing
+	if alloc, ok := allocatedBytes(f); ok {
+		need = max(0, min(missing, o.Size-alloc))
+	}
 	if free, ok, err := freeSpace(dir); err != nil {
 		return "", err
-	} else if ok && uint64(missing) > free {
-		return "", fmt.Errorf("not enough free space in %s: need %d more bytes, have %d (partial download kept)", dir, missing, free)
+	} else if ok && uint64(need) > free {
+		return "", fmt.Errorf("not enough free space in %s: need %d more bytes, have %d (partial download kept)", dir, need, free)
 	}
 	if err := preallocate(f, o.Size); err != nil {
 		return "", fmt.Errorf("preallocate: %w", err)
 	}
-	if err := d.fetch(ctx, present, streams); err != nil {
+	d.verified.Store(o.Size - missing)
+	stopProgress := reportProgress(progress, o.Size, &d.verified)
+	err = d.fetch(ctx, present, streams)
+	stopProgress()
+	if err != nil {
 		return "", fmt.Errorf("%w (partial download kept; rerun receive to resume)", err)
 	}
 	if err := f.Sync(); err != nil {
 		return "", err
 	}
+	// Publish only the inode that was verified.
+	fst, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if pst, err := os.Lstat(part); err != nil || !os.SameFile(pst, fst) {
+		return "", fmt.Errorf("partial file %s was replaced during the download; not publishing", part)
+	}
+	// Windows cannot remove a file that is still open.
 	if err := f.Close(); err != nil {
 		return "", err
 	}
 	if err := os.Link(part, dest); err != nil {
 		return "", fmt.Errorf("publish without overwrite: %w", err)
 	}
-	os.Remove(statePath)
-	os.Remove(part)
+	for _, p := range []string{statePath, part} {
+		if err := os.Remove(p); err != nil && progress != nil {
+			fmt.Fprintf(progress, "warning: could not remove %s: %v\n", p, err)
+		}
+	}
 	if err := syncDir(dir); err != nil {
 		return dest, fmt.Errorf("file saved at %s, but syncing the directory failed: %w", dest, err)
 	}
-	if err := src.ack(ctx); err != nil {
+	unconfirmed, err := ackWithRetry(ctx, src)
+	if err != nil {
 		return dest, fmt.Errorf("file saved at %s, but acknowledgement failed: %w", dest, err)
 	}
+	if unconfirmed && progress != nil {
+		fmt.Fprintln(progress, "warning: the acknowledgement reply was lost and the sender has since finished or exited; the file is saved and verified")
+	}
 	return dest, nil
+}
+
+// ackWithRetry sends the final acknowledgement up to v2Attempts times. An
+// attempt is lost when its request was written and no HTTP status came back.
+// The first row that matches gives the result (see docs/how-it-works.md):
+//
+//	attempts                                     result
+//	an attempt gets 2xx                          confirmed
+//	lost, then 410 or connection refused         unconfirmed: nil error, warning
+//	otherwise, any HTTP status (410 included)    rejected: error
+//	otherwise                                    failed: error
+//
+// A later HTTP status clears an earlier lost attempt: the sender stops
+// listening once it records an ack, so a sender that still answers has not
+// recorded it. A 410 after a rejection means another receiver or a burn.
+func ackWithRetry(ctx context.Context, src chunkSource) (unconfirmed bool, err error) {
+	var wrote atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteRequest: func(i httptrace.WroteRequestInfo) {
+		if i.Err == nil {
+			wrote.Store(true)
+		}
+	}})
+	var lost bool      // an attempt was lost and no HTTP status came after it
+	var rejected error // the latest HTTP status other than 2xx and 410
+	for attempt := range v2Attempts {
+		if attempt > 0 {
+			t := time.NewTimer(v2Backoff << attempt)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return false, ctx.Err()
+			case <-t.C:
+			}
+		}
+		wrote.Store(false)
+		err = src.ack(ctx)
+		switch {
+		case err == nil:
+			return false, nil
+		case ctx.Err() != nil:
+			return false, err
+		case errors.Is(err, ErrOfferGone) || connRefused(err):
+			if lost {
+				return true, nil
+			}
+			if errors.Is(err, ErrOfferGone) {
+				return false, ackRejected(rejected, err)
+			}
+		case httpStatus(err):
+			lost, rejected = false, err
+		case wrote.Load():
+			lost = true
+		}
+	}
+	return false, ackRejected(rejected, err)
+}
+
+// httpStatus reports whether err carries the sender's HTTP answer.
+func httpStatus(err error) bool {
+	var s statusError
+	return errors.As(err, &s) || errors.Is(err, ErrSenderEncrypted) || errors.Is(err, ErrSenderPlaintext)
+}
+
+// ackRejected names an earlier rejection when the last error is not it.
+func ackRejected(rejected, last error) error {
+	var s statusError
+	switch {
+	case rejected == nil || rejected == last:
+		return last
+	case errors.As(rejected, &s):
+		return fmt.Errorf("sender rejected it with HTTP %d, then: %w", int(s), last)
+	default:
+		return fmt.Errorf("sender rejected it (%v), then: %w", rejected, last)
+	}
+}
+
+// connRefused reports a refused TCP connection. Windows reports
+// WSAECONNREFUSED (10061), which syscall does not map to ECONNREFUSED.
+func connRefused(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.Errno(10061))
+}
+
+// progressEvery is a variable so tests can shorten it.
+var progressEvery = 5 * time.Second
+
+// reportProgress writes a line to w every progressEvery until stop is called.
+func reportProgress(w io.Writer, total int64, done *atomic.Int64) (stop func()) {
+	if w == nil || total == 0 {
+		return func() {}
+	}
+	quit := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		t := time.NewTicker(progressEvery)
+		defer t.Stop()
+		start, startBytes := time.Now(), done.Load()
+		for {
+			select {
+			case <-quit:
+				return
+			case <-t.C:
+				n := done.Load()
+				rate := float64(n-startBytes) / time.Since(start).Seconds()
+				fmt.Fprintf(w, "  %s of %s (%.1f%%), %s/s\n", humanBytes(n), humanBytes(total), 100*float64(n)/float64(total), humanBytes(int64(rate)))
+			}
+		}
+	}()
+	return func() { close(quit); <-finished }
+}
+
+func humanBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for m := n / unit; m >= unit; m /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }
